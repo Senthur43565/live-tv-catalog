@@ -2,7 +2,7 @@ name: Sync Merged Live TV Catalog
 
 on:
   schedule:
-    # Refresh merged famelack-data + iptv-org catalog every 12 hours (free, zero servers)
+    # Refresh merged famelack-data + iptv-org + cartoons catalogs every 12 hours (free, zero servers)
     - cron: '0 */12 * * *'
   workflow_dispatch:
 
@@ -26,12 +26,15 @@ jobs:
       - name: Build merged Live TV catalog JSON
         run: node scripts/build_live_tv_catalog.mjs live-tv-out
 
+      - name: Build classic cartoons & official studio catalogs
+        run: node scripts/build_cartoons_catalog.mjs live-tv-out
+
       - name: Publish to orphan branch live-tv-data
         run: |
           cd live-tv-out
           git init -b live-tv-data
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add catalog_merged.json summary.json
-          git commit -m "chore(live-tv): update merged catalog $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git add catalog_merged.json summary.json cartoons_classic.json official_cartoon_sources.json
+          git commit -m "chore(live-tv): update merged TV & cartoons catalog $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           git push --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" live-tv-data
