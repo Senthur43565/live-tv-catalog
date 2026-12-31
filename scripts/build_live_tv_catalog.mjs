@@ -4,9 +4,10 @@
  *   1. famelack/famelack-data (MIT-licensed curated TV JSON + category index + official YouTube embeds)
  *   2. iptv-org/api (channels.json + feeds.json + streams.json)
  *
- * Outputs a compact merged catalog (v2):
+ * Outputs a compact merged catalog (v3):
  *   - Direct HTTPS & HTTP streams (HTTPS sorted first as primary, HTTP as fallback / HTTP-only channels)
  *   - Official YouTube-only live embeds from famelack-data (played inside isolated WebView)
+ *   - Official channel logos (`img`) from iptv-org/api/logos.json (HTTPS raster PNG/WEBP/JPG preferred)
  *   - Deduplicated per country (`cc::url`) so diaspora streams don't erase home-country listings (e.g. StarVijay.in)
  *   - Backfilled categories from famelack category feeds + iptv-org categories
  *   - No NSFW entries
@@ -121,6 +122,60 @@ async function loadFamelackCategoryMap() {
   return map;
 }
 
+function scoreLogo(logo) {
+  if (!logo || typeof logo.url !== "string") return -1;
+  const url = logo.url.trim();
+  if (!url.toLowerCase().startsWith("https://")) return -1;
+  if (logo.in_use === false) return -1;
+  const fmt = (logo.format || "").toUpperCase();
+  const ext = url.split("?")[0].toLowerCase();
+  // Prefer raster formats that Android Coil decodes natively without an SVG dependency
+  let score = 0;
+  if (fmt === "PNG" || ext.endsWith(".png")) score += 40;
+  else if (fmt === "WEBP" || ext.endsWith(".webp")) score += 35;
+  else if (fmt === "JPEG" || fmt === "JPG" || ext.endsWith(".jpg") || ext.endsWith(".jpeg")) score += 30;
+  else return -1;
+
+  if (!logo.feed) score += 20;
+  const tags = Array.isArray(logo.tags) ? logo.tags.map((t) => String(t).toLowerCase()) : [];
+  if (tags.includes("white")) score -= 8; // white-only logos are hard to read on light surfaces
+  if (tags.includes("horizontal")) score -= 2;
+
+  const w = Number(logo.width) || 0;
+  if (w >= 100 && w <= 600) score += 10;
+  else if (w > 600 && w <= 1200) score += 6;
+  else if (w > 0 && w < 64) score -= 5;
+  return score;
+}
+
+function buildLogoIndex(iptvLogos, iptvChannels) {
+  const bestById = new Map();
+  for (const logo of iptvLogos) {
+    if (!logo || !logo.channel) continue;
+    const score = scoreLogo(logo);
+    if (score < 0) continue;
+    const prev = bestById.get(logo.channel);
+    if (!prev || score > prev.score) {
+      bestById.set(logo.channel, { url: logo.url.trim(), score });
+    }
+  }
+  const logoByIptvId = new Map();
+  for (const [id, entry] of bestById.entries()) {
+    logoByIptvId.set(id, entry.url);
+  }
+  const logoByKey = new Map();
+  for (const ch of iptvChannels) {
+    if (!ch || ch.is_nsfw || !ch.id || !ch.name) continue;
+    const logoUrl = logoByIptvId.get(ch.id);
+    if (!logoUrl) continue;
+    const key = normalizeKey(ch.country, ch.name);
+    if (key && !logoByKey.has(key)) {
+      logoByKey.set(key, logoUrl);
+    }
+  }
+  return { logoByIptvId, logoByKey };
+}
+
 async function main() {
   console.log("Fetching famelack-data + iptv-org datasets...");
   const [
@@ -131,6 +186,7 @@ async function main() {
     iptvChannels,
     iptvFeeds,
     iptvStreams,
+    iptvLogos,
   ] = await Promise.all([
     fetchJson(`${FAMELACK_BASE}/categories/all.json`),
     fetchJson(`${FAMELACK_BASE}/countries_metadata.json`),
@@ -139,7 +195,13 @@ async function main() {
     fetchJson(`${IPTV_ORG_BASE}/channels.json`),
     fetchJson(`${IPTV_ORG_BASE}/feeds.json`),
     fetchJson(`${IPTV_ORG_BASE}/streams.json`),
+    fetchJson(`${IPTV_ORG_BASE}/logos.json`).catch((err) => {
+      console.warn("Could not fetch iptv-org logos.json:", err.message);
+      return [];
+    }),
   ]);
+
+  const { logoByIptvId, logoByKey } = buildLogoIndex(Array.isArray(iptvLogos) ? iptvLogos : [], iptvChannels);
 
   // Index iptv-org feeds -> channel languages
   const langsByIptvId = new Map();
@@ -223,6 +285,7 @@ async function main() {
       target.l = [...langSet];
       if (!target.cat && ch.category) target.cat = ch.category;
       if (!target.yt && ytUrl) target.yt = ytUrl;
+      if (!target.img && ch.logoUrl) target.img = ch.logoUrl;
       return;
     }
 
@@ -243,6 +306,7 @@ async function main() {
     if (ch.isGeoBlocked) entry.g = true;
     if (ch.category) entry.cat = ch.category;
     if (ytUrl) entry.yt = ytUrl;
+    if (ch.logoUrl) entry.img = ch.logoUrl;
 
     merged.push(entry);
     if (key) indexByKey.set(key, idx);
@@ -262,6 +326,7 @@ async function main() {
       ...rawStreams.filter(isYouTubeUrl),
     ];
     const id = (dto.nanoid || "").trim();
+    const famKey = normalizeKey(dto.country, dto.name);
     upsertChannel({
       id,
       name: dto.name,
@@ -271,16 +336,18 @@ async function main() {
       youtubeUrl: extractFirstYouTubeUrl(rawYt),
       isGeoBlocked: Boolean(dto.isGeoBlocked),
       category: famelackCatMap.get(id) || "",
+      logoUrl: famKey ? logoByKey.get(famKey) || null : null,
     });
   }
   const afterFamelack = merged.length;
 
-  // 2. Merge additional iptv-org channels & backup streams (with feeds.json language codes!)
+  // 2. Merge additional iptv-org channels & backup streams (with feeds.json language codes & logos!)
   for (const ch of iptvChannels) {
     if (!ch || ch.is_nsfw || !ch.id || !ch.name) continue;
     const chStreams = streamsByIptvId.get(ch.id);
     if (!chStreams || chStreams.length === 0) continue;
     const feedLangs = langsByIptvId.get(ch.id);
+    const chKey = normalizeKey(ch.country, ch.name);
     upsertChannel({
       id: `iptv_${ch.id}`,
       name: ch.name,
@@ -290,6 +357,7 @@ async function main() {
       youtubeUrl: null,
       isGeoBlocked: false,
       category: Array.isArray(ch.categories) && ch.categories.length > 0 ? ch.categories[0].toLowerCase() : "",
+      logoUrl: logoByIptvId.get(ch.id) || (chKey ? logoByKey.get(chKey) || null : null),
     });
   }
 
@@ -301,6 +369,7 @@ async function main() {
   let httpOnlyCount = 0;
   let ytOnlyCount = 0;
   let emptyCatCount = 0;
+  let withLogoCount = 0;
   for (const ch of merged) {
     if (ch.c) countryCounts.set(ch.c, (countryCounts.get(ch.c) || 0) + 1);
     for (const l of ch.l) {
@@ -309,6 +378,7 @@ async function main() {
     if (ch.s.length === 0 && ch.yt) ytOnlyCount++;
     else if (ch.s.length > 0 && ch.s.every((x) => x.u.toLowerCase().startsWith("http://"))) httpOnlyCount++;
     if (!ch.cat) emptyCatCount++;
+    if (ch.img) withLogoCount++;
   }
 
   const countries = {};
@@ -332,7 +402,7 @@ async function main() {
   }
 
   const bundle = {
-    v: 2,
+    v: 3,
     updatedAt: new Date().toISOString(),
     total: merged.length,
     countries,
@@ -352,11 +422,12 @@ async function main() {
   const kanCount = langCounts.get("kan") || 0;
 
   const summary = {
-    version: 2,
+    version: 3,
     updatedAt: bundle.updatedAt,
     fromFamelack: afterFamelack,
     totalMerged: merged.length,
     addedFromIptvOrg: merged.length - afterFamelack,
+    channelsWithLogo: withLogoCount,
     httpOnlyChannels: httpOnlyCount,
     youtubeOnlyChannels: ytOnlyCount,
     uncategorizedChannels: emptyCatCount,
