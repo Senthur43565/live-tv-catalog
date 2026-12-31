@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency Node 20+ script that merges:
- *   1. famelack/famelack-data (MIT-licensed curated TV JSON)
+ *   1. famelack/famelack-data (MIT-licensed curated TV JSON + category index + official YouTube embeds)
  *   2. iptv-org/api (channels.json + feeds.json + streams.json)
  *
- * Outputs a compact merged catalog (HTTPS direct streams only, no YouTube URLs,
- * no NSFW entries, deduplicated with backup stream URLs and custom HTTP headers).
+ * Outputs a compact merged catalog (v2):
+ *   - Direct HTTPS & HTTP streams (HTTPS sorted first as primary, HTTP as fallback / HTTP-only channels)
+ *   - Official YouTube-only live embeds from famelack-data (played inside isolated WebView)
+ *   - Deduplicated per country (`cc::url`) so diaspora streams don't erase home-country listings (e.g. StarVijay.in)
+ *   - Backfilled categories from famelack category feeds + iptv-org categories
+ *   - No NSFW entries
  *
  * Usage: node scripts/build_live_tv_catalog.mjs [outputDir]
  */
@@ -17,12 +21,37 @@ const FAMELACK_BASE = "https://raw.githubusercontent.com/famelack/famelack-data/
 const IPTV_ORG_BASE = "https://iptv-org.github.io/api";
 const YT_HINTS = ["youtube.com", "youtu.be", "youtube-nocookie.com"];
 
-function isDirectHttps(raw) {
+const FAMELACK_CATEGORIES = [
+  "animation", "business", "classic", "comedy", "cooking", "culture",
+  "documentary", "education", "entertainment", "family", "general", "kids",
+  "lifestyle", "movies", "music", "news", "outdoor", "public", "relax",
+  "science", "series", "sports", "travel", "weather",
+];
+
+function isYouTubeUrl(raw) {
+  if (typeof raw !== "string") return false;
+  const lower = raw.trim().toLowerCase();
+  return YT_HINTS.some((h) => lower.includes(h));
+}
+
+function isDirectStream(raw) {
   if (typeof raw !== "string") return false;
   const u = raw.trim();
-  if (!u.toLowerCase().startsWith("https://")) return false;
   const lower = u.toLowerCase();
-  return !YT_HINTS.some((h) => lower.includes(h));
+  if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false;
+  return !isYouTubeUrl(u);
+}
+
+function extractFirstYouTubeUrl(candidates) {
+  for (const raw of candidates) {
+    if (typeof raw !== "string") continue;
+    const u = raw.trim();
+    const lower = u.toLowerCase();
+    if ((lower.startsWith("https://") || lower.startsWith("http://")) && isYouTubeUrl(u)) {
+      return u;
+    }
+  }
+  return null;
 }
 
 function normalizeKey(countryCode, name) {
@@ -39,7 +68,7 @@ function normalizeKey(countryCode, name) {
 async function fetchJson(url) {
   const res = await fetch(url, {
     headers: {
-      "User-Agent": "InsiderFlexLiveTvCatalogBuilder/1.0",
+      "User-Agent": "InsiderFlexLiveTvCatalogBuilder/2.0",
       "Accept": "application/json",
     },
   });
@@ -49,11 +78,11 @@ async function fetchJson(url) {
   return res.json();
 }
 
-function dedupeStreams(streams) {
+function dedupeAndSortStreams(streams) {
   const seen = new Set();
   const out = [];
   for (const s of streams) {
-    if (!s || !isDirectHttps(s.url)) continue;
+    if (!s || !isDirectStream(s.url)) continue;
     const url = s.url.trim();
     if (seen.has(url)) continue;
     seen.add(url);
@@ -62,7 +91,34 @@ function dedupeStreams(streams) {
     if (s.referrer && s.referrer.trim()) entry.r = s.referrer.trim();
     out.push(entry);
   }
+  // Always prefer HTTPS over HTTP when a channel has both
+  out.sort((a, b) => {
+    const aHttps = a.u.toLowerCase().startsWith("https://") ? 0 : 1;
+    const bHttps = b.u.toLowerCase().startsWith("https://") ? 0 : 1;
+    return aHttps - bHttps;
+  });
   return out;
+}
+
+async function loadFamelackCategoryMap() {
+  const map = new Map();
+  const results = await Promise.allSettled(
+    FAMELACK_CATEGORIES.map(async (cat) => {
+      const items = await fetchJson(`${FAMELACK_BASE}/categories/${cat}.json`);
+      return { cat, items };
+    })
+  );
+  for (const res of results) {
+    if (res.status !== "fulfilled" || !Array.isArray(res.value.items)) continue;
+    const { cat, items } = res.value;
+    for (const item of items) {
+      const id = (item?.nanoid || "").trim();
+      if (id && !map.has(id)) {
+        map.set(id, cat);
+      }
+    }
+  }
+  return map;
 }
 
 async function main() {
@@ -71,6 +127,7 @@ async function main() {
     famelackAll,
     famelackCountries,
     famelackLanguages,
+    famelackCatMap,
     iptvChannels,
     iptvFeeds,
     iptvStreams,
@@ -78,6 +135,7 @@ async function main() {
     fetchJson(`${FAMELACK_BASE}/categories/all.json`),
     fetchJson(`${FAMELACK_BASE}/countries_metadata.json`),
     fetchJson(`${FAMELACK_BASE}/languages_metadata.json`),
+    loadFamelackCategoryMap(),
     fetchJson(`${IPTV_ORG_BASE}/channels.json`),
     fetchJson(`${IPTV_ORG_BASE}/feeds.json`),
     fetchJson(`${IPTV_ORG_BASE}/streams.json`),
@@ -99,10 +157,10 @@ async function main() {
     }
   }
 
-  // Index iptv-org streams -> channel direct HTTPS streams
+  // Index iptv-org streams -> channel direct HTTPS & HTTP streams
   const streamsByIptvId = new Map();
   for (const st of iptvStreams) {
-    if (!st || !st.channel || !isDirectHttps(st.url)) continue;
+    if (!st || !st.channel || !isDirectStream(st.url)) continue;
     let list = streamsByIptvId.get(st.channel);
     if (!list) {
       list = [];
@@ -115,23 +173,25 @@ async function main() {
     });
   }
 
-  // Track merged channels by key and stream URL for deduplication
+  // Track merged channels by key and country-scoped stream URL for deduplication
   const merged = [];
   const indexByKey = new Map();
-  const indexByUrl = new Map();
+  const indexByCountryUrl = new Map();
   const seenIds = new Set();
 
   function upsertChannel(ch) {
-    const cleanStreams = dedupeStreams(ch.streams);
-    if (cleanStreams.length === 0) return;
+    const cleanStreams = dedupeAndSortStreams(ch.streams);
+    const ytUrl = ch.youtubeUrl && isYouTubeUrl(ch.youtubeUrl) ? ch.youtubeUrl.trim() : null;
+    if (cleanStreams.length === 0 && !ytUrl) return;
 
     const cc = (ch.countryCode || "").trim().toUpperCase();
     const key = normalizeKey(cc, ch.name);
     let existingIdx = key && indexByKey.has(key) ? indexByKey.get(key) : -1;
     if (existingIdx === -1) {
       for (const s of cleanStreams) {
-        if (indexByUrl.has(s.u)) {
-          existingIdx = indexByUrl.get(s.u);
+        const scopedKey = `${cc}::${s.u}`;
+        if (indexByCountryUrl.has(scopedKey)) {
+          existingIdx = indexByCountryUrl.get(scopedKey);
           break;
         }
       }
@@ -140,12 +200,21 @@ async function main() {
     if (existingIdx >= 0) {
       const target = merged[existingIdx];
       const combinedUrls = new Set(target.s.map((x) => x.u));
+      let added = false;
       for (const s of cleanStreams) {
         if (!combinedUrls.has(s.u)) {
           target.s.push(s);
           combinedUrls.add(s.u);
-          indexByUrl.set(s.u, existingIdx);
+          indexByCountryUrl.set(`${cc}::${s.u}`, existingIdx);
+          added = true;
         }
+      }
+      if (added) {
+        target.s.sort((a, b) => {
+          const aHttps = a.u.toLowerCase().startsWith("https://") ? 0 : 1;
+          const bHttps = b.u.toLowerCase().startsWith("https://") ? 0 : 1;
+          return aHttps - bHttps;
+        });
       }
       const langSet = new Set(target.l);
       for (const l of ch.languages) {
@@ -153,6 +222,7 @@ async function main() {
       }
       target.l = [...langSet];
       if (!target.cat && ch.category) target.cat = ch.category;
+      if (!target.yt && ytUrl) target.yt = ytUrl;
       return;
     }
 
@@ -172,27 +242,35 @@ async function main() {
     };
     if (ch.isGeoBlocked) entry.g = true;
     if (ch.category) entry.cat = ch.category;
+    if (ytUrl) entry.yt = ytUrl;
 
     merged.push(entry);
     if (key) indexByKey.set(key, idx);
-    for (const s of cleanStreams) indexByUrl.set(s.u, idx);
+    for (const s of cleanStreams) indexByCountryUrl.set(`${cc}::${s.u}`, idx);
   }
 
-  // 1. Insert curated famelack channels first (preferred stream order)
+  // 1. Insert curated famelack channels first (preferred stream order + official YouTube embeds)
   for (const dto of famelackAll) {
     if (!dto || !dto.name) continue;
-    const rawUrls = [
+    const rawStreams = [
       ...(dto.sources?.streams || []),
       ...(dto.stream_urls || []),
     ];
+    const rawYt = [
+      ...(dto.sources?.youtube || []),
+      ...(dto.youtube_urls || []),
+      ...rawStreams.filter(isYouTubeUrl),
+    ];
+    const id = (dto.nanoid || "").trim();
     upsertChannel({
-      id: (dto.nanoid || "").trim(),
+      id,
       name: dto.name,
       countryCode: dto.country,
       languages: Array.isArray(dto.languages) ? dto.languages : [],
-      streams: rawUrls.map((url) => ({ url })),
+      streams: rawStreams.map((url) => ({ url })),
+      youtubeUrl: extractFirstYouTubeUrl(rawYt),
       isGeoBlocked: Boolean(dto.isGeoBlocked),
-      category: "",
+      category: famelackCatMap.get(id) || "",
     });
   }
   const afterFamelack = merged.length;
@@ -209,6 +287,7 @@ async function main() {
       countryCode: ch.country,
       languages: feedLangs ? [...feedLangs] : [],
       streams: chStreams,
+      youtubeUrl: null,
       isGeoBlocked: false,
       category: Array.isArray(ch.categories) && ch.categories.length > 0 ? ch.categories[0].toLowerCase() : "",
     });
@@ -219,11 +298,17 @@ async function main() {
   // Recompute accurate country & language counts across the merged dataset
   const countryCounts = new Map();
   const langCounts = new Map();
+  let httpOnlyCount = 0;
+  let ytOnlyCount = 0;
+  let emptyCatCount = 0;
   for (const ch of merged) {
     if (ch.c) countryCounts.set(ch.c, (countryCounts.get(ch.c) || 0) + 1);
     for (const l of ch.l) {
       langCounts.set(l, (langCounts.get(l) || 0) + 1);
     }
+    if (ch.s.length === 0 && ch.yt) ytOnlyCount++;
+    else if (ch.s.length > 0 && ch.s.every((x) => x.u.toLowerCase().startsWith("http://"))) httpOnlyCount++;
+    if (!ch.cat) emptyCatCount++;
   }
 
   const countries = {};
@@ -247,7 +332,7 @@ async function main() {
   }
 
   const bundle = {
-    v: 1,
+    v: 2,
     updatedAt: new Date().toISOString(),
     total: merged.length,
     countries,
@@ -267,10 +352,14 @@ async function main() {
   const kanCount = langCounts.get("kan") || 0;
 
   const summary = {
+    version: 2,
     updatedAt: bundle.updatedAt,
     fromFamelack: afterFamelack,
     totalMerged: merged.length,
     addedFromIptvOrg: merged.length - afterFamelack,
+    httpOnlyChannels: httpOnlyCount,
+    youtubeOnlyChannels: ytOnlyCount,
+    uncategorizedChannels: emptyCatCount,
     countriesCount: countryCounts.size,
     languagesCount: langCounts.size,
     bytes: sizeBytes,
