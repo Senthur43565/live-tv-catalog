@@ -1,0 +1,21 @@
+{
+  "version": 3,
+  "updatedAt": "2027-01-02T17:41:09.891Z",
+  "fromFamelack": 7210,
+  "totalMerged": 11810,
+  "addedFromIptvOrg": 4600,
+  "channelsWithLogo": 9964,
+  "httpOnlyChannels": 1407,
+  "youtubeOnlyChannels": 527,
+  "uncategorizedChannels": 2087,
+  "countriesCount": 185,
+  "languagesCount": 224,
+  "bytes": 3056291,
+  "sampleLangs": {
+    "tam": 120,
+    "tel": 78,
+    "hin": 344,
+    "mal": 86,
+    "kan": 32
+  }
+}
